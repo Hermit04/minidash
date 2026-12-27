@@ -1,0 +1,33 @@
+# Builds minidash.exe and publishes it as a release when a version tag such as v0.1.0 is pushed.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag matches Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" <(tr -d '\r' < Cargo.toml)
+      - name: Build
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          cargo +stable-x86_64-pc-windows-gnu build --release --locked
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd target/release
+          sha256sum minidash.exe | tr -d '*' > minidash.exe.sha256
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          gh release create "$GITHUB_REF_NAME" minidash.exe minidash.exe.sha256 --verify-tag --title "Minidash $GITHUB_REF_NAME" --notes-from-tag

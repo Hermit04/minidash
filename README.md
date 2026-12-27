@@ -22,6 +22,10 @@ A clock and PC stats dashboard for a small second screen on Windows. Written in 
 - A full-screen alert when the GPU is too hot, or memory or the disk is almost full
 - Light: about 4 MB of private memory and under 1% CPU at 800x480 with the default 5 updates per second, measured on a Ryzen 5 3400G
 
+## Download
+
+Get `minidash.exe` from the [latest release](https://github.com/Hermit04/minidash/releases/latest). There is nothing to install. The file is not code-signed, so Windows may show a warning the first time you open it.
+
 ## Using it
 
 Run `minidash.exe`. It fills the second screen and stays on top there. It picks a USB display whose driver name contains `usb_graphic` if there is one, otherwise the smallest screen that is not the primary one. With no second screen, it stays hidden until one is connected.
