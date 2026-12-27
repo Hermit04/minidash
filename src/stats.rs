@@ -74,6 +74,7 @@ impl Stats {
         push(&mut self.ram_hist, ram);
         push(&mut self.net_hist, self.down);
     }
+    pub fn disk_percent(&self) -> f64 { if self.disk_total == 0 { 0.0 } else { 100.0 * (1.0 - self.disk_free as f64 / self.disk_total as f64) } }
     pub fn ram_percent(&self) -> f64 { 100.0 * self.ram_used as f64 / self.ram_total.max(1) as f64 }
 }
 

@@ -133,6 +133,37 @@ impl Frame {
         });
     }
 
+    /// Fills a box from the bottom up to the current value; the top edge is the recent history.
+    pub fn level(&self, k: Card, step: f32, c: Rgb, v: &VecDeque<f64>, max: f64, slide: f32) {
+        let Some(&oldest) = v.front() else { return };
+        unsafe { GdiFlush(); }
+        let mut px = self.px.borrow_mut();
+        let (l, r) = ((k.x as i32).max(0), ((k.x + k.w) as i32).min(self.w));
+        let (t, b) = ((k.y as i32).max(0), ((k.y + k.h) as i32).min(self.h));
+        let solid = (c.0 as u32) << 16 | (c.1 as u32) << 8 | c.2 as u32;
+        let curve = |x: f32| {
+            let back = ((k.x + k.w - x) / step).max(0.0) + 1.0 - slide;
+            let i = back as usize;
+            // Before the first sample the level simply continues.
+            let at = |n: usize| (v.len().checked_sub(n + 1).map_or(oldest, |j| v[j]) / max) as f32;
+            let (p, q, f) = (at(i), at(i + 1), back.fract());
+            k.y + k.h * (1.0 - (p + (q - p) * f * f * (3.0 - 2.0 * f)).clamp(0.0, 1.0))
+        };
+        for x in l..r {
+            let (a, b2) = (curve(x as f32), curve(x as f32 + 1.0));
+            let (top, steep) = ((a + b2) / 2.0, (b2 - a).hypot(1.0)); // softens steep edges too
+            let first = ((top - steep / 2.0) as i32).max(t);
+            for y in first..b {
+                let at = &mut px[(y * self.w + x) as usize];
+                let cover = (y as f32 + 0.5 - top) / steep + 0.5;
+                *at = if cover >= 1.0 { solid } else {
+                    let m = Rgb((*at >> 16) as u8, (*at >> 8) as u8, *at as u8).mix(c, cover);
+                    (m.0 as u32) << 16 | (m.1 as u32) << 8 | m.2 as u32
+                };
+            }
+        }
+    }
+
     /// Smooth filled graph across the bottom of a card, newest value at the right edge.
     /// `slide` runs from 0 to 1 between samples, moving the curve along by one step.
     pub fn graph(&self, k: Card, top: f32, step: f32, line: f32, c: Rgb, v: &VecDeque<f64>, max: f64, slide: f32) {

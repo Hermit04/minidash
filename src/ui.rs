@@ -1,17 +1,21 @@
 //! Responsive views. Everything is placed in design units, then scaled to real pixels.
-use crate::{gfx::{Card, Frame, Rgb}, settings::Settings, stats::{gb, rate, Stats}, win::*};
-use std::{collections::VecDeque, ptr::null};
+use crate::{alert::Kind, gfx::{Card, Frame, Rgb}, settings::Settings, stats::{gb, rate, Stats}, win::*};
+use std::{collections::VecDeque, ptr::null, time::Duration};
 
 /// Ring start colour, then ring end colour (also used for labels and graphs).
 type Pair = (Rgb, Rgb);
 
-struct Theme { bg: Pair, card: Pair, edge: Rgb, track: Rgb, text: Rgb, muted: Rgb, warm: Rgb, hot: Rgb, cpu: Pair, gpu: Pair, ram: Pair, net: Pair }
+struct Theme { bg: Pair, card: Pair, edge: Rgb, track: Rgb, text: Rgb, muted: Rgb, warm: Rgb, hot: Rgb, cpu: Pair, gpu: Pair, ram: Pair, net: Pair,
+    /// Flat fills of the Levels view, chosen so `text` stays readable on them.
+    levels: [Rgb; 4], level_warm: Rgb, level_hot: Rgb,
+}
 
 const MIDNIGHT: Theme = Theme {
     bg: (Rgb(18, 27, 46), Rgb(6, 8, 14)), card: (Rgb(33, 43, 63), Rgb(18, 24, 37)), edge: Rgb(52, 65, 91), track: Rgb(47, 58, 81),
     text: Rgb(244, 247, 252), muted: Rgb(164, 177, 200), warm: Rgb(255, 184, 64), hot: Rgb(255, 82, 82),
     cpu: (Rgb(45, 112, 255), Rgb(84, 200, 255)), gpu: (Rgb(208, 58, 190), Rgb(255, 128, 214)),
     ram: (Rgb(126, 87, 255), Rgb(204, 146, 255)), net: (Rgb(20, 184, 140), Rgb(94, 234, 170)),
+    levels: [Rgb(37, 102, 216), Rgb(135, 69, 201), Rgb(20, 128, 111), Rgb(74, 91, 115)], level_warm: Rgb(176, 98, 0), level_hot: Rgb(190, 40, 34),
 };
 /// In the same order as `settings::THEMES`.
 const THEMES: [Theme; 3] = [
@@ -22,13 +26,17 @@ const THEMES: [Theme; 3] = [
         text: Rgb(20, 28, 44), muted: Rgb(84, 98, 122), warm: Rgb(204, 112, 0), hot: Rgb(212, 38, 38),
         cpu: (Rgb(37, 99, 235), Rgb(12, 128, 208)), gpu: (Rgb(170, 36, 152), Rgb(208, 54, 164)),
         ram: (Rgb(98, 64, 220), Rgb(134, 82, 230)), net: (Rgb(8, 132, 98), Rgb(6, 146, 104)),
+        levels: [Rgb(150, 193, 255), Rgb(219, 178, 245), Rgb(146, 220, 203), Rgb(186, 201, 222)], level_warm: Rgb(255, 196, 92), level_hot: Rgb(255, 150, 142),
     },
 ];
+
+/// 0 = normal, 1 = warm, 2 = hot.
+fn state(v: f64, warm: f64, hot: f64) -> usize { if v >= hot { 2 } else if v >= warm { 1 } else { 0 } }
 
 impl Theme {
     /// Swaps a card's own colours for amber or red once a value passes its limits.
     fn heat(&self, v: f64, warm: f64, hot: f64, normal: Pair) -> Pair {
-        if v >= hot { (self.hot.mix(self.bg.1, 0.25), self.hot) } else if v >= warm { (self.warm.mix(self.hot, 0.4), self.warm) } else { normal }
+        match state(v, warm, hot) { 2 => (self.hot.mix(self.bg.1, 0.25), self.hot), 1 => (self.warm.mix(self.hot, 0.4), self.warm), _ => normal }
     }
 }
 
@@ -52,7 +60,7 @@ impl Layout {
     }
 }
 
-pub struct Fonts { scale: f64, clock_size: f64, clock: H, mark: H, date: H, label: H, value: H, gauge: H, small: H }
+pub struct Fonts { scale: f64, clock_size: f64, clock: H, mark: H, date: H, label: H, value: H, gauge: H, small: H, note: H, level: H, level_small: H }
 
 impl Fonts {
     pub fn new(scale: f64, clock_size: f64) -> Fonts {
@@ -63,7 +71,8 @@ impl Fonts {
         Fonts {
             scale, clock_size,
             clock: font(clock_size, 400), mark: font(clock_size * 4.0 / 15.0, 400), date: font(28.0, 400), label: font(19.0, 600),
-            value: font(50.0, 600), gauge: font(36.0, 600), small: font(19.0, 400),
+            value: font(50.0, 600), gauge: font(36.0, 600), small: font(19.0, 400), note: font(22.0, 400),
+            level: font(88.0, 600), level_small: font(56.0, 600),
         }
     }
     /// Rebuilds the fonts when a size has changed, so text is always drawn at its real size.
@@ -73,7 +82,7 @@ impl Fonts {
 }
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [self.clock, self.mark, self.date, self.label, self.value, self.gauge, self.small] { unsafe { DeleteObject(f); } }
+        for f in [self.clock, self.mark, self.date, self.label, self.value, self.gauge, self.small, self.note, self.level, self.level_small] { unsafe { DeleteObject(f); } }
     }
 }
 
@@ -163,7 +172,7 @@ fn size(b: u64) -> String {
 }
 
 enum Face { Ring(Option<f64>), Number(String, &'static str) }
-struct Tile<'a> { name: &'a str, color: Pair, face: Face, note: String, extra: String, hist: &'a VecDeque<f64>, max: f64 }
+struct Tile<'a> { name: &'a str, state: usize, color: Pair, face: Face, note: String, extra: String, hist: &'a VecDeque<f64>, max: f64 }
 
 /// Equal cards in a grid that fills the space below `top`.
 struct Cards { cols: usize, top: f64, w: f64, h: f64 }
@@ -191,7 +200,7 @@ struct Scene<'a> {
 /// Draws the chosen view, filling the frame.
 pub fn draw(to: &Frame, f: &mut Fonts, set: &Settings, when: &When, s: &Stats, now: &Shown) {
     let lay = Layout::new(to.w, to.h);
-    f.fit(lay.scale, match (set.view, lay.tall) { (1, false) => 270.0, (1, true) => 160.0, _ => 150.0 });
+    f.fit(lay.scale, match (set.view, lay.tall) { (0, _) => 96.0, (2, false) => 270.0, (2, true) => 160.0, _ => 150.0 });
     let t = &THEMES[set.theme];
 
     let vram = s.gpu.vram_mb.map(|v| format!("{:.1} GB", v as f64 / 1024.0));
@@ -204,24 +213,57 @@ pub fn draw(to: &Frame, f: &mut Fonts, set: &Settings, when: &When, s: &Stats, n
     };
     let ((down, du), (up, uu)) = (rate(s.down), rate(s.up));
     let tiles = [
-        Tile { name: "CPU", color: t.heat(s.cpu, 75.0, 90.0, t.cpu), face: Face::Ring(Some(now.cpu)), note: "in use".into(), extra: String::new(), hist: &s.cpu_hist, max: 100.0 },
+        Tile { name: "CPU", state: state(s.cpu, 75.0, 90.0), color: t.heat(s.cpu, 75.0, 90.0, t.cpu), face: Face::Ring(Some(now.cpu)), note: "in use".into(), extra: String::new(), hist: &s.cpu_hist, max: 100.0 },
         // Full GPU load is normal in games, so its colour follows temperature instead.
-        Tile { name: "GPU", color: t.heat(s.gpu.temp.unwrap_or(0) as f64, 80.0, 90.0, t.gpu), face: Face::Ring(s.gpu.load.map(|_| now.gpu)), note: gpu_note, extra: temp.unwrap_or_default(), hist: &s.gpu_hist, max: 100.0 },
-        Tile { name: "RAM", color: t.heat(s.ram_percent(), 80.0, 92.0, t.ram), face: Face::Ring(Some(now.ram)), note: format!("{:.1} of {:.0} GB", gb(s.ram_used), gb(s.ram_total)), extra: String::new(), hist: &s.ram_hist, max: 100.0 },
+        Tile { name: "GPU", state: state(s.gpu.temp.unwrap_or(0) as f64, 80.0, 90.0), color: t.heat(s.gpu.temp.unwrap_or(0) as f64, 80.0, 90.0, t.gpu), face: Face::Ring(s.gpu.load.map(|_| now.gpu)), note: gpu_note, extra: temp.unwrap_or_default(), hist: &s.gpu_hist, max: 100.0 },
+        Tile { name: "RAM", state: state(s.ram_percent(), 80.0, 92.0), color: t.heat(s.ram_percent(), 80.0, 92.0, t.ram), face: Face::Ring(Some(now.ram)), note: format!("{:.1} of {:.0} GB", gb(s.ram_used), gb(s.ram_total)), extra: String::new(), hist: &s.ram_hist, max: 100.0 },
         Tile {
-            name: "DOWNLOAD", color: t.net, extra: String::new(),
+            name: "DOWNLOAD", state: 0, color: t.net, extra: String::new(),
             face: if s.online { Face::Number(down, du) } else { Face::Number("–".into(), "offline") },
             note: if s.online { format!("{up} {uu} up") } else { String::new() },
             hist: &s.net_hist, max: now.net_max,
         },
     ];
 
-    let used = (1000.0 * (1.0 - s.disk_free as f64 / s.disk_total.max(1) as f64)).round() / 10.0;
+    let used = (s.disk_percent() * 10.0).round() / 10.0;
     let (free, total) = (size(s.disk_free), size(s.disk_total));
     // The still parts of a view are redrawn only when something in this key changes.
     let key = format!("{}|{}|{}|{}|{}|{free}|{total}|{used}|{:?}", set.view, set.theme, when.clock, when.mark, when.date, tiles.each_ref().map(|t| t.color));
     let scene = Scene { c: Canvas { to, s: lay.scale }, lay, f, t, when, now, tiles, free, total, used, disk: t.heat(used, 85.0, 95.0, t.net), key };
-    match set.view { 1 => scene.clock(), 2 => scene.graphs(), _ => scene.dashboard() }
+    match set.view { 0 => scene.levels(), 2 => scene.clock(), 3 => scene.graphs(), _ => scene.dashboard() }
+}
+
+fn lasted(d: Duration) -> String {
+    match d.as_secs() { s @ 0..=59 => format!("{s} s"), s @ 60..=3599 => format!("{} min", s / 60), s => format!("{} h", s / 3600) }
+}
+
+/// Fills the whole screen with one problem.
+pub fn draw_alert(to: &Frame, f: &mut Fonts, when: &When, s: &Stats, kind: Kind, d: Duration) {
+    const RED: Rgb = Rgb(179, 38, 30);
+    const WHITE: Rgb = Rgb(255, 255, 255);
+    const SOFT: Rgb = Rgb(255, 222, 218);
+    let lay = Layout::new(to.w, to.h);
+    f.fit(lay.scale, if lay.tall { 196.0 } else { 270.0 });
+    let c = Canvas { to, s: lay.scale };
+    let limit = kind.limits().0;
+    let (title, big, first, second) = match kind {
+        Kind::Gpu => ("GPU is hot", format!("{}°", s.gpu.temp.unwrap_or(0)), format!("Load {}%", s.gpu.load.unwrap_or(0)), format!("Over {limit:.0}°C for {}", lasted(d))),
+        Kind::Ram => ("Memory is almost full", format!("{:.0}%", s.ram_percent()), format!("{:.1} of {:.0} GB in use", gb(s.ram_used), gb(s.ram_total)), format!("Over {limit:.0}% for {}", lasted(d))),
+        Kind::Disk => ("Disk C: is almost full", format!("{:.0}%", s.disk_percent()), format!("{} free of {}", size(s.disk_free), size(s.disk_total)), "Free up some space".into()),
+    };
+    let right = lay.w - 32.0;
+    let clock = format!("{} {}", when.clock, when.mark);
+    to.still(&format!("alert|{title}|{big}|{first}|{second}|{clock}"), || {
+        to.backdrop(RED, RED);
+        c.text(f.gauge, WHITE, 32.0, 62.0, At::Left, right - 32.0 - if lay.tall { 0.0 } else { 170.0 }, title);
+        // The number sits midway between the title and the details.
+        let (low, tall) = (lay.h - 112.0, f.clock_size * 0.7);
+        c.text(f.clock, WHITE, 24.0, (80.0 + low + tall) / 2.0 - 8.0, At::Left, right - 24.0, &big);
+        c.text(f.date, WHITE, 32.0, lay.h - 72.0, At::Left, right - 32.0, &first);
+        c.text(f.date, WHITE, 32.0, lay.h - 34.0, At::Left, right - 32.0 - 142.0, &second);
+        c.text(f.date, WHITE, right, if lay.tall { lay.h - 72.0 } else { 62.0 }, At::Right, 160.0, clock.trim());
+        c.text(f.small, SOFT, right, lay.h - 34.0, At::Right, 142.0, "Click to dismiss");
+    });
 }
 
 impl Scene<'_> {
@@ -236,6 +278,54 @@ impl Scene<'_> {
     }
     /// A line that fills once a minute.
     fn minute(&self, y: f64) { self.c.bar(24.0, y, self.lay.w - 48.0, 4.0, self.when.second as f64 / 60.0, self.t.cpu); }
+
+    /// Full-height columns (or bands on tall screens), each filled to its current value.
+    fn levels(&self) {
+        let Scene { c, lay, f, t, when, .. } = self;
+        let right = lay.w - 24.0;
+        let top = if lay.tall { 156.0 } else { 120.0 };
+        let place = |i: usize| {
+            let (cols, rows) = if lay.tall { (1, 4) } else { (4, 1) };
+            let (w, h) = (lay.w / cols as f64, (lay.h - top) / rows as f64);
+            let (x, y) = ((i % cols) as f64 * w, top + (i / cols) as f64 * h);
+            // One pixel of background separates neighbours.
+            let (l, u) = (c.snap(x), c.snap(y));
+            (x, y, w, h, Card { x: l, y: u, w: c.snap(x + w) - l - if lay.tall { 0.0 } else { 1.0 }, h: c.snap(y + h) - u - if lay.tall { 1.0 } else { 0.0 }, r: 0.0 })
+        };
+        c.to.still(&self.key, || {
+            c.to.backdrop(t.bg.0, t.bg.1);
+            for i in 0..4 { c.to.card(place(i).4, t.card.1, t.card.1, t.card.1, 0.0); }
+            let w = c.text(f.clock, t.text, 22.0, 90.0, At::Left, 260.0, &when.clock);
+            let m = c.text(f.mark, t.muted, 32.0 + w, 90.0, At::Left, 70.0, &when.mark);
+            let after = 52.0 + w + m;
+            let color = if self.disk == t.net { t.muted } else { self.disk.1 };
+            if lay.tall {
+                c.text(f.note, color, right, 90.0, At::Right, right - after, &format!("{} free", self.free));
+                c.text(f.date, t.text, 24.0, 134.0, At::Left, right - 24.0, &when.date);
+            } else {
+                c.text(f.date, t.text, right, 50.0, At::Right, right - after, &when.date);
+                c.text(f.note, color, right, 86.0, At::Right, right - after, &format!("Disk C: {} free", self.free));
+            }
+            c.track(0.0, top - 5.0, lay.w, 4.0, t.track);
+        });
+        c.bar(0.0, top - 5.0, lay.w, 4.0, self.when.second as f64 / 60.0, t.cpu);
+        for (i, tile) in self.tiles.iter().enumerate() {
+            let (x, y, w, h, area) = place(i);
+            let fill = match tile.state { 0 => t.levels[i], 1 => t.level_warm, _ => t.level_hot };
+            // The busiest download stays a little below the top, so its shape is visible.
+            let max = if matches!(tile.face, Face::Number(..)) { tile.max * 1.25 } else { tile.max };
+            c.to.level(area, c.px(2.0).max(1.0), fill, tile.hist, max, self.now.slide);
+            let font = if matches!(tile.face, Face::Number(..)) { f.level_small } else { f.level };
+            c.text(f.date, t.text, x + 18.0, y + 36.0, At::Left, w - 30.0, tile.name);
+            if lay.tall {
+                c.text(f.note, t.text, x + 18.0, y + h - 22.0, At::Left, 190.0, &tile.note);
+                self.reading(tile, font, t.text, right, y + h - 22.0, At::Right, w - 240.0);
+            } else {
+                self.reading(tile, font, t.text, x + 16.0, y + h - 56.0, At::Left, w - 22.0);
+                c.text(f.note, t.text, x + 18.0, y + h - 22.0, At::Left, w - 24.0, &tile.note);
+            }
+        }
+    }
 
     /// Clock and disk on top, ring gauges with short graphs below.
     fn dashboard(&self) {
@@ -291,7 +381,7 @@ impl Scene<'_> {
     }
 
     /// Value and unit on one baseline, starting at `x` or ending there.
-    fn reading(&self, tile: &Tile, font: H, x: f64, y: f64, at: At, room: f64) {
+    fn reading(&self, tile: &Tile, font: H, unit_color: Rgb, x: f64, y: f64, at: At, room: f64) {
         let (c, f, t) = (&self.c, self.f, self.t);
         let (v, unit) = match &tile.face {
             Face::Ring(v) => (v.map_or("–".into(), |v| format!("{v:.0}")), if v.is_some() { "%" } else { "" }),
@@ -300,7 +390,7 @@ impl Scene<'_> {
         let (vw, uw) = (c.width(font, &v), c.width(f.small, unit));
         let x = if at == At::Right { x - vw - 6.0 - uw } else { x };
         c.text(font, t.text, x, y, At::Left, room - 6.0 - uw, &v);
-        c.text(f.small, t.muted, x + vw + 6.0, y, At::Left, room, unit);
+        c.text(f.small, unit_color, x + vw + 6.0, y, At::Left, room, unit);
     }
 
     /// A clock to read from across the room, with one small card per reading.
@@ -330,7 +420,7 @@ impl Scene<'_> {
         for (i, tile) in self.tiles.iter().enumerate() {
             let (x, y, _) = cards.at(i, c);
             c.text(f.small, t.muted, x + cards.w - 14.0, y + 28.0, At::Right, 80.0, &tile.extra);
-            self.reading(tile, f.gauge, x + 14.0, y + 69.0, At::Left, cards.w - 28.0);
+            self.reading(tile, f.gauge, t.muted, x + 14.0, y + 69.0, At::Left, cards.w - 28.0);
             let v = match tile.face { Face::Ring(v) => v.unwrap_or(0.0), Face::Number(..) => tile.hist.back().copied().unwrap_or(0.0) };
             c.bar(x + 14.0, y + 82.0, cards.w - 28.0, 7.0, v / tile.max, tile.color);
         }
@@ -360,7 +450,7 @@ impl Scene<'_> {
             let (x, y, card) = cards.at(i, c);
             self.graph(card, y + 72.0, tile);
             c.text(f.small, t.muted, x + 16.0, y + 56.0, At::Left, 160.0, &tile.note);
-            self.reading(tile, f.value, x + cards.w - 16.0, y + 54.0, At::Right, cards.w - 190.0);
+            self.reading(tile, f.value, t.muted, x + cards.w - 16.0, y + 54.0, At::Right, cards.w - 190.0);
         }
     }
 }
@@ -421,19 +511,38 @@ mod tests {
         for w in (320..=1920).step_by(160) { for h in (240..=1080).step_by(120) { show(&format!("sweep-{view}"), w, h, view, 0, &when, &s); } }
     }
     #[test]
-    fn dashboard_fits_a_sweep_of_sizes() { sweep(0); }
+    fn levels_fit_a_sweep_of_sizes() { sweep(0); }
     #[test]
-    fn clock_fits_a_sweep_of_sizes() { sweep(1); }
+    fn dashboard_fits_a_sweep_of_sizes() { sweep(1); }
     #[test]
-    fn graphs_fit_a_sweep_of_sizes() { sweep(2); }
+    fn clock_fits_a_sweep_of_sizes() { sweep(2); }
+    #[test]
+    fn graphs_fit_a_sweep_of_sizes() { sweep(3); }
     #[test]
     fn every_view_and_theme_renders() {
         let (when, mut s) = worst();
         let g = 1u64 << 30;
         (s.cpu, s.ram_used, s.ram_total, s.disk_free, s.disk_total) = (34.0, 14 * g, 30 * g, 327 * g, 446 * g);
         s.gpu = Reading { load: Some(62), temp: Some(58), vram_mb: Some(3200) };
-        assert_eq!((THEMES.len(), 3), (crate::settings::THEMES.len(), crate::settings::VIEWS.len()));
-        for view in 0..3 { for theme in 0..3 { for (w, h) in [(800, 480), (480, 800), (1920, 480)] { show(&format!("v{view}t{theme}-{w}x{h}"), w, h, view, theme, &when, &s); } } }
+        // Gentle, believable history that ends at the current value.
+        let drift = |end: f64, by: f64| (0..700).map(|i| { let t = (699 - i) as f64; end + by * (t * 0.11).sin() * (1.0 + (t * 0.037).cos()) }).collect::<VecDeque<f64>>();
+        s.down = 8.4 * 1048576.0;
+        s.up = 0.6 * 1048576.0;
+        (s.cpu_hist, s.gpu_hist, s.ram_hist, s.net_hist) = (drift(34.0, 6.0), drift(62.0, 9.0), drift(47.0, 0.8), drift(s.down, 2.4e6));
+        assert_eq!((THEMES.len(), 4), (crate::settings::THEMES.len(), crate::settings::VIEWS.len()));
+        for view in 0..4 { for theme in 0..3 { for (w, h) in [(800, 480), (480, 800), (1920, 480)] { show(&format!("v{view}t{theme}-{w}x{h}"), w, h, view, theme, &when, &s); } } }
+    }
+    #[test]
+    fn alerts_fit_every_size() {
+        let (when, s) = worst();
+        for (k, name) in [(Kind::Gpu, "gpu"), (Kind::Ram, "ram"), (Kind::Disk, "disk")] {
+            for (w, h) in [(320, 240), (480, 320), (800, 480), (1024, 600), (1920, 1080), (1920, 480), (320, 480), (480, 480), (480, 800), (480, 1920)] {
+                let to = Frame::new(w, h).unwrap();
+                draw_alert(&to, &mut Fonts::new(1.0, 150.0), &when, &s, k, Duration::from_secs(59 * 60));
+                std::fs::create_dir_all("target/renders").unwrap();
+                to.save(&format!("target/renders/alert-{name}-{w}x{h}.bmp"));
+            }
+        }
     }
     #[test]
     fn clock_styles_differ() {

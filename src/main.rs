@@ -1,5 +1,6 @@
 //! Clock and PC stats for a small secondary screen of any size or shape.
 #![windows_subsystem = "windows"]
+mod alert;
 mod gfx;
 mod gpu;
 mod settings;
@@ -14,7 +15,7 @@ use std::{cell::RefCell, ptr::null, time::{Duration, Instant}};
 use win::*;
 
 
-struct App { set: Settings, stats: Stats, gpu: Option<gpu::Gpu>, fonts: ui::Fonts, placed: Option<RECT>, frame: Option<gfx::Frame>, shown: ui::Shown, sampled: Instant, drawn: Instant, looked: Instant }
+struct App { set: Settings, alerts: alert::Alerts, stats: Stats, gpu: Option<gpu::Gpu>, fonts: ui::Fonts, placed: Option<RECT>, frame: Option<gfx::Frame>, shown: ui::Shown, sampled: Instant, drawn: Instant, looked: Instant }
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
 
@@ -80,11 +81,31 @@ unsafe fn paint(hwnd: H) {
         let slide = if a.set.frame_ms() as u128 >= every.as_millis() { 1.0 } else { a.sampled.elapsed().as_secs_f32() / every.as_secs_f32() };
         a.shown.advance(&a.stats, a.drawn.elapsed().as_secs_f64(), slide);
         a.drawn = Instant::now();
-        ui::draw(to, &mut a.fonts, &a.set, &ui::When::now(a.set.clock), &a.stats, &a.shown);
+        let when = ui::When::now(a.set.clock);
+        match a.alert() {
+            Some((kind, d)) => ui::draw_alert(to, &mut a.fonts, &when, &a.stats, kind, d),
+            None => ui::draw(to, &mut a.fonts, &a.set, &when, &a.stats, &a.shown),
+        }
         GdiFlush();
         BitBlt(dc, 0, 0, r.r, r.b, to.dc, 0, 0, 0x00CC_0020);
     });
     EndPaint(hwnd, &ps);
+}
+
+impl App {
+    fn alert(&self) -> Option<(alert::Kind, Duration)> {
+        if self.set.alerts == 0 { self.alerts.current(Instant::now()) } else { None }
+    }
+}
+
+/// Dismisses an alert if one is showing, otherwise moves to the next view.
+fn click(h: H) {
+    let dismissed = APP.with_borrow_mut(|a| a.as_mut().is_some_and(|a| match a.alert() {
+        Some((kind, _)) => { a.alerts.dismiss(kind); true }
+        None => false,
+    }));
+    if dismissed { unsafe { InvalidateRect(h, null(), 0); } }
+    else { change(h, |s| s.view = (s.view + 1) % settings::VIEWS.len()); }
 }
 
 /// Applies and saves a changed setting.
@@ -132,7 +153,7 @@ unsafe extern "system" fn wndproc(h: H, m: u32, w: usize, l: isize) -> isize {
             // WM_TIMER
             let look = APP.with_borrow_mut(|a| a.as_mut().is_some_and(|a| {
                 let due = a.sampled.elapsed() + Duration::from_millis(a.set.frame_ms() as u64 / 4) >= a.set.sample_every(); // allows for timer jitter
-                if due { a.stats.sample(a.gpu.as_ref()); a.sampled = Instant::now(); }
+                if due { a.stats.sample(a.gpu.as_ref()); a.alerts.update(&a.stats, Instant::now()); a.sampled = Instant::now(); }
                 // Windows announces display changes, so this check is only a fallback.
                 let look = a.looked.elapsed() >= Duration::from_secs(5);
                 if look { a.looked = Instant::now(); }
@@ -145,7 +166,7 @@ unsafe extern "system" fn wndproc(h: H, m: u32, w: usize, l: isize) -> isize {
             // WM_DISPLAYCHANGE: Windows may have moved the window, so always place it again
             place(h, true);
         }
-        0x0202 => change(h, |s| s.view = (s.view + 1) % settings::VIEWS.len()), // WM_LBUTTONUP: next view
+        0x0202 => click(h), // WM_LBUTTONUP
         0x0205 => menu(h), // WM_RBUTTONUP
         0x0002 => PostQuitMessage(0),
         _ => return DefWindowProcW(h, m, w, l),
@@ -164,6 +185,7 @@ fn main() {
         let set = Settings::load();
         let mut app = App {
             set,
+            alerts: Default::default(),
             stats: Stats::default(),
             gpu: gpu::Gpu::open(&primary),
             fonts: ui::Fonts::new(1.0, 150.0),
@@ -206,10 +228,15 @@ mod cost {
         time("find screen", 50, || { target(); });
         time("gpu read", 50, || { if let Some(g) = &g { g.read(); } });
         time("sample without gpu", 50, || s.sample(None));
+        for i in 0..stats::HISTORY { for h in [&mut s.cpu_hist, &mut s.gpu_hist, &mut s.ram_hist, &mut s.net_hist] { h.push_back((i % 50) as f64); } }
+        (s.cpu, s.ram_used, s.ram_total) = (40.0, 1, 2);
         time("format time", 50, || { ui::When::now(0); });
         let (to, mut f) = (gfx::Frame::new(800, 480).unwrap(), ui::Fonts::new(1.0, 150.0));
         let (when, shown) = (ui::When::now(0), ui::Shown::settled(&s));
-        time("draw 800x480", 100, || ui::draw(&to, &mut f, &Settings::default(), &when, &s, &shown));
+        for (view, name) in settings::VIEWS.iter().enumerate() {
+            let set = Settings { view, ..Default::default() };
+            time(&format!("draw {name}"), 200, || ui::draw(&to, &mut f, &set, &when, &s, &shown));
+        }
         time("  copy layer", 100, || to.still("x", || {}));
         time("  one ring at 50%", 100, || to.ring(100.0, 100.0, 50.0, 11.0, 0.5, gfx::Rgb(1, 2, 3), gfx::Rgb(9, 9, 9)));
         let k = gfx::Card { x: 0.0, y: 0.0, w: 183.0, h: 254.0, r: 16.0 };

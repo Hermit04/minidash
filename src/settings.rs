@@ -2,24 +2,25 @@
 use crate::win::*;
 use std::{ffi::c_void, fs, path::PathBuf, ptr::null_mut, time::Duration};
 
-pub const VIEWS: &[&str] = &["Dashboard", "Big clock", "Graphs"];
+pub const VIEWS: &[&str] = &["Levels", "Dashboard", "Big clock", "Graphs"];
 pub const THEMES: &[&str] = &["Midnight", "Black", "Light"];
+pub const ALERTS: &[&str] = &["On", "Off"];
 pub const CLOCKS: &[&str] = &["Same as Windows", "12-hour", "24-hour"];
 pub const SPEEDS: &[&str] = &["1 per second", "2 per second", "5 per second", "10 per second", "30 per second"];
 const RATES: [u32; 5] = [1, 2, 5, 10, 30];
 
 /// Each field is an index into the matching list above.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Settings { pub view: usize, pub theme: usize, pub clock: usize, pub speed: usize }
+pub struct Settings { pub view: usize, pub theme: usize, pub clock: usize, pub speed: usize, pub alerts: usize }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { view: 0, theme: 0, clock: 0, speed: 2 } }
+    fn default() -> Self { Settings { view: 0, theme: 0, clock: 0, speed: 2, alerts: 0 } }
 }
 
 impl Settings {
     /// Name, choices and value of every setting; the menu and the file are both built from this.
-    pub fn fields(&mut self) -> [(&'static str, &'static [&'static str], &mut usize); 4] {
-        [("View", VIEWS, &mut self.view), ("Theme", THEMES, &mut self.theme), ("Clock", CLOCKS, &mut self.clock), ("Updates", SPEEDS, &mut self.speed)]
+    pub fn fields(&mut self) -> [(&'static str, &'static [&'static str], &mut usize); 5] {
+        [("View", VIEWS, &mut self.view), ("Theme", THEMES, &mut self.theme), ("Clock", CLOCKS, &mut self.clock), ("Updates", SPEEDS, &mut self.speed), ("Alerts", ALERTS, &mut self.alerts)]
     }
     /// Milliseconds between screen updates.
     pub fn frame_ms(&self) -> u32 { 1000 / RATES[self.speed] }
@@ -86,7 +87,7 @@ mod tests {
     use super::*;
     #[test]
     fn settings_survive_a_round_trip() {
-        let s = Settings { view: 2, theme: 1, clock: 2, speed: 4 };
+        let s = Settings { view: 2, theme: 1, clock: 2, speed: 4, alerts: 1 };
         assert_eq!(Settings::parse(&s.text()), s);
     }
     #[test]
