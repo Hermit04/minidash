@@ -1,0 +1,19 @@
+[package]
+name = "minidash"
+version = "0.1.0"
+edition = "2021"
+description = "Clock and PC stats dashboard for a small second screen on Windows"
+license = "MIT"
+repository = "https://github.com/Hermit04/minidash"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
+strip = true
+
+# The renderer is slow unoptimised, and the tests draw hundreds of frames.
+[profile.test]
+opt-level = 2
